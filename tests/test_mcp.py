@@ -532,17 +532,12 @@ async def test_mcp_session_manager_runs_once_per_asgi_lifespan(
     assert stops == 1
 
 
-HAS_STORED_QUERIES = hasattr(Datasette, "get_query")
-
-
 def datasette_with_config(paths, config, **kwargs):
-    # Datasette 1.0 reads queries, permissions, and plugin settings from config=
-    key = "config" if HAS_STORED_QUERIES else "metadata"
-    return Datasette(paths, **{key: config}, **kwargs)
+    return Datasette(paths, config=config, **kwargs)
 
 
-CANNED_QUERIES_CONFIG = {
-    "plugins": {"datasette-mcp": {"canned_queries": True}},
+STORED_QUERIES_CONFIG = {
+    "plugins": {"datasette-mcp": {"stored_queries": True}},
     "databases": {
         "test": {
             "queries": {
@@ -575,8 +570,7 @@ CANNED_QUERIES_CONFIG = {
                 },
                 "add_author_as_actor": {
                     "sql": (
-                        "insert into authors (name) "
-                        "values (:name || '-' || :_actor_id)"
+                        "insert into authors (name) values (:name || '-' || :_actor_id)"
                     ),
                     "write": True,
                     "allow": {"id": "allowed"},
@@ -588,42 +582,42 @@ CANNED_QUERIES_CONFIG = {
 
 
 @pytest_asyncio.fixture
-async def canned_datasette(datasette):
+async def stored_datasette(datasette):
     path = datasette.get_database("test").path
-    canned = datasette_with_config([path], CANNED_QUERIES_CONFIG)
-    await canned.invoke_startup()
-    return canned
+    stored = datasette_with_config([path], STORED_QUERIES_CONFIG)
+    await stored.invoke_startup()
+    return stored
 
 
 @pytest.mark.asyncio
-async def test_canned_query_tools_disabled_by_default(datasette):
+async def test_stored_query_tools_disabled_by_default(datasette):
     path = datasette.get_database("test").path
     without_setting = datasette_with_config(
         [path],
-        {"databases": CANNED_QUERIES_CONFIG["databases"]},
+        {"databases": STORED_QUERIES_CONFIG["databases"]},
     )
     async with Client(create_mcp_server(without_setting)) as client:
         tools = (await client.list_tools()).tools
 
-    assert "list_canned_queries" not in {tool.name for tool in tools}
+    assert "list_stored_queries" not in {tool.name for tool in tools}
 
 
 @pytest.mark.asyncio
-async def test_canned_query_tools_registered_when_enabled(canned_datasette):
-    async with Client(create_mcp_server(canned_datasette)) as client:
+async def test_stored_query_tools_registered_when_enabled(stored_datasette):
+    async with Client(create_mcp_server(stored_datasette)) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
 
     assert list(tools) == [
         "list_databases",
         "get_database_schema",
         "execute_sql",
-        "list_canned_queries",
-        "execute_canned_query",
-        "execute_writable_canned_query",
+        "list_stored_queries",
+        "execute_stored_query",
+        "execute_writable_stored_query",
     ]
-    for name in ("list_canned_queries", "execute_canned_query"):
+    for name in ("list_stored_queries", "execute_stored_query"):
         assert tools[name].annotations.read_only_hint is True
-    writable = tools["execute_writable_canned_query"].annotations
+    writable = tools["execute_writable_stored_query"].annotations
     assert writable.read_only_hint is False
     assert writable.destructive_hint is True
     for tool in tools.values():
@@ -632,15 +626,15 @@ async def test_canned_query_tools_registered_when_enabled(canned_datasette):
 
 
 @pytest.mark.asyncio
-async def test_list_canned_queries(canned_datasette):
+async def test_list_stored_queries(stored_datasette):
     async with Client(
-        create_mcp_server(canned_datasette), raise_exceptions=True
+        create_mcp_server(stored_datasette), raise_exceptions=True
     ) as client:
-        all_queries = await client.call_tool("list_canned_queries")
+        all_queries = await client.call_tool("list_stored_queries")
         test_queries = await client.call_tool(
-            "list_canned_queries", {"database": "test"}
+            "list_stored_queries", {"database": "test"}
         )
-        missing = await client.call_tool("list_canned_queries", {"database": "missing"})
+        missing = await client.call_tool("list_stored_queries", {"database": "missing"})
 
     queries = {q["name"]: q for q in all_queries.structured_content["queries"]}
     # Queries with an allow block are hidden from the anonymous actor
@@ -667,10 +661,10 @@ async def test_list_canned_queries(canned_datasette):
 
 
 @pytest.mark.asyncio
-async def test_execute_canned_query(canned_datasette):
-    async with Client(create_mcp_server(canned_datasette)) as client:
+async def test_execute_stored_query(stored_datasette):
+    async with Client(create_mcp_server(stored_datasette)) as client:
         found = await client.call_tool(
-            "execute_canned_query",
+            "execute_stored_query",
             {
                 "database": "test",
                 "query": "author_by_name",
@@ -678,11 +672,11 @@ async def test_execute_canned_query(canned_datasette):
             },
         )
         missing_parameter = await client.call_tool(
-            "execute_canned_query",
+            "execute_stored_query",
             {"database": "test", "query": "author_by_name"},
         )
         unknown_parameter = await client.call_tool(
-            "execute_canned_query",
+            "execute_stored_query",
             {
                 "database": "test",
                 "query": "author_by_name",
@@ -690,7 +684,7 @@ async def test_execute_canned_query(canned_datasette):
             },
         )
         missing_query = await client.call_tool(
-            "execute_canned_query",
+            "execute_stored_query",
             {"database": "test", "query": "missing"},
         )
 
@@ -701,41 +695,41 @@ async def test_execute_canned_query(canned_datasette):
         "truncated": False,
     }
     assert missing_parameter.structured_content["rows"] == []
-    assert "Unknown parameters for canned query 'author_by_name': nam" in (
+    assert "Unknown parameters for stored query 'author_by_name': nam" in (
         tool_error_text(unknown_parameter)
     )
-    assert "Canned query 'missing' does not exist or is not available" in (
+    assert "Stored query 'missing' does not exist or is not available" in (
         tool_error_text(missing_query)
     )
 
 
 @pytest.mark.asyncio
-async def test_read_and_write_canned_query_tools_are_not_interchangeable(
-    canned_datasette,
+async def test_read_and_write_stored_query_tools_are_not_interchangeable(
+    stored_datasette,
 ):
-    async with Client(create_mcp_server(canned_datasette)) as client:
+    async with Client(create_mcp_server(stored_datasette)) as client:
         write_as_read = await client.call_tool(
-            "execute_canned_query",
+            "execute_stored_query",
             {"database": "test", "query": "add_author", "parameters": {"name": "X"}},
         )
         read_as_write = await client.call_tool(
-            "execute_writable_canned_query",
+            "execute_writable_stored_query",
             {"database": "test", "query": "author_by_name"},
         )
         count = await client.call_tool(
-            "execute_canned_query", {"database": "test", "query": "secret_sql"}
+            "execute_stored_query", {"database": "test", "query": "secret_sql"}
         )
 
-    assert "use execute_writable_canned_query" in tool_error_text(write_as_read)
-    assert "use execute_canned_query" in tool_error_text(read_as_write)
+    assert "use execute_writable_stored_query" in tool_error_text(write_as_read)
+    assert "use execute_stored_query" in tool_error_text(read_as_write)
     assert count.structured_content["rows"] == [{"count": 2}]
 
 
 @pytest.mark.asyncio
-async def test_execute_writable_canned_query(canned_datasette):
-    async with Client(create_mcp_server(canned_datasette)) as client:
+async def test_execute_writable_stored_query(stored_datasette):
+    async with Client(create_mcp_server(stored_datasette)) as client:
         custom_message = await client.call_tool(
-            "execute_writable_canned_query",
+            "execute_writable_stored_query",
             {
                 "database": "test",
                 "query": "add_author",
@@ -743,7 +737,7 @@ async def test_execute_writable_canned_query(canned_datasette):
             },
         )
         default_message = await client.call_tool(
-            "execute_writable_canned_query",
+            "execute_writable_stored_query",
             {
                 "database": "test",
                 "query": "add_author_default_message",
@@ -751,7 +745,7 @@ async def test_execute_writable_canned_query(canned_datasette):
             },
         )
         broken = await client.call_tool(
-            "execute_writable_canned_query",
+            "execute_writable_stored_query",
             {"database": "test", "query": "broken_write", "parameters": {"name": "X"}},
         )
         names = await client.call_tool(
@@ -778,13 +772,13 @@ async def test_execute_writable_canned_query(canned_datasette):
 
 
 @pytest.mark.asyncio
-async def test_writable_canned_query_rejected_for_immutable_database(datasette):
+async def test_writable_stored_query_rejected_for_immutable_database(datasette):
     path = datasette.get_database("test").path
-    canned = datasette_with_config([], CANNED_QUERIES_CONFIG, immutables=[path])
+    stored = datasette_with_config([], STORED_QUERIES_CONFIG, immutables=[path])
 
-    async with Client(create_mcp_server(canned)) as client:
+    async with Client(create_mcp_server(stored)) as client:
         result = await client.call_tool(
-            "execute_writable_canned_query",
+            "execute_writable_stored_query",
             {"database": "test", "query": "add_author", "parameters": {"name": "X"}},
         )
 
@@ -792,23 +786,23 @@ async def test_writable_canned_query_rejected_for_immutable_database(datasette):
 
 
 @pytest.mark.asyncio
-async def test_canned_queries_hidden_with_database(datasette):
+async def test_stored_queries_hidden_with_database(datasette):
     path = datasette.get_database("test").path
     config = {
-        "plugins": CANNED_QUERIES_CONFIG["plugins"],
+        "plugins": STORED_QUERIES_CONFIG["plugins"],
         "databases": {
             "test": dict(
-                CANNED_QUERIES_CONFIG["databases"]["test"],
+                STORED_QUERIES_CONFIG["databases"]["test"],
                 allow={"id": "allowed"},
             )
         },
     }
-    canned = datasette_with_config([path], config)
+    stored = datasette_with_config([path], config)
 
-    async with Client(create_mcp_server(canned)) as client:
-        listed = await client.call_tool("list_canned_queries")
+    async with Client(create_mcp_server(stored)) as client:
+        listed = await client.call_tool("list_stored_queries")
         executed = await client.call_tool(
-            "execute_canned_query",
+            "execute_stored_query",
             {"database": "test", "query": "secret_sql"},
         )
 
@@ -817,18 +811,18 @@ async def test_canned_queries_hidden_with_database(datasette):
 
 
 @pytest.mark.asyncio
-async def test_canned_query_permissions_use_http_actor(canned_datasette):
-    actor_cookie = canned_datasette.sign({"a": {"id": "allowed"}}, "actor")
+async def test_stored_query_permissions_use_http_actor(stored_datasette):
+    actor_cookie = stored_datasette.sign({"a": {"id": "allowed"}}, "actor")
 
-    app = canned_datasette.app()
+    app = stored_datasette.app()
     async with run_asgi_lifespan(app):
         async with mcp_client_for_app(app) as anonymous_client:
             anonymous_read = await anonymous_client.call_tool(
-                "execute_canned_query",
+                "execute_stored_query",
                 {"database": "test", "query": "private_query"},
             )
             anonymous_write = await anonymous_client.call_tool(
-                "execute_writable_canned_query",
+                "execute_writable_stored_query",
                 {
                     "database": "test",
                     "query": "add_author_as_actor",
@@ -840,10 +834,10 @@ async def test_canned_query_permissions_use_http_actor(canned_datasette):
             cookies={"ds_actor": actor_cookie},
         ) as allowed_client:
             listed = await allowed_client.call_tool(
-                "list_canned_queries", {"database": "test"}
+                "list_stored_queries", {"database": "test"}
             )
             allowed_write = await allowed_client.call_tool(
-                "execute_writable_canned_query",
+                "execute_writable_stored_query",
                 {
                     "database": "test",
                     "query": "add_author_as_actor",
@@ -851,7 +845,7 @@ async def test_canned_query_permissions_use_http_actor(canned_datasette):
                 },
             )
             allowed_read = await allowed_client.call_tool(
-                "execute_canned_query",
+                "execute_stored_query",
                 {"database": "test", "query": "private_query"},
             )
 
@@ -870,8 +864,8 @@ async def test_canned_query_permissions_use_http_actor(canned_datasette):
 @pytest.mark.parametrize(
     "tool,query",
     [
-        ("execute_canned_query", "author_by_name"),
-        ("execute_writable_canned_query", "add_author"),
+        ("execute_stored_query", "author_by_name"),
+        ("execute_writable_stored_query", "add_author"),
     ],
 )
 @pytest.mark.parametrize(
@@ -890,7 +884,7 @@ async def test_canned_query_permissions_use_http_actor(canned_datasette):
 )
 @pytest.mark.asyncio
 async def test_parameter_preparation_errors_reach_client(
-    canned_datasette,
+    stored_datasette,
     monkeypatch,
     tool,
     query,
@@ -900,23 +894,23 @@ async def test_parameter_preparation_errors_reach_client(
 ):
     error = error_type(*error_args)
 
-    async def broken_parameters(db, canned_query):
+    async def broken_parameters(db, stored_query):
         raise error
 
-    monkeypatch.setattr(datasette_mcp, "_canned_query_parameters", broken_parameters)
-    async with mcp_http_client(canned_datasette) as client:
+    monkeypatch.setattr(datasette_mcp, "_stored_query_parameters", broken_parameters)
+    async with mcp_http_client(stored_datasette) as client:
         result = await client.call_tool(
             tool,
             {"database": "test", "query": query, "parameters": {"name": "Test"}},
         )
-        rows = await canned_datasette.get_database("test").execute(
+        rows = await stored_datasette.get_database("test").execute(
             "select name from authors order by id"
         )
 
     message = tool_error_text(result)
     assert (
         f"Unexpected {error_description} while preparing parameters for "
-        f"canned query {query!r} in database 'test'."
+        f"stored query {query!r} in database 'test'."
     ) in message
     assert "The query was not executed." in message
     assert "server log" not in message.lower()
@@ -926,9 +920,6 @@ async def test_parameter_preparation_errors_reach_client(
     assert [row["name"] for row in rows] == ["ADA", "GRACE"]
 
 
-@pytest.mark.skipif(
-    not HAS_STORED_QUERIES, reason="Eager magic parameter resolution needs Datasette 1.0"
-)
 @pytest.mark.parametrize("write", [False, True], ids=["read", "write"])
 @pytest.mark.parametrize(
     "actor,parameter",
@@ -948,31 +939,31 @@ async def test_missing_actor_parameter_reports_error_before_execution(
         if write
         else f"select :{parameter} as actor_value"
     )
-    canned = datasette_with_config(
+    stored = datasette_with_config(
         [path],
         {
-            "plugins": {"datasette-mcp": {"canned_queries": True}},
+            "plugins": {"datasette-mcp": {"stored_queries": True}},
             "databases": {
                 "test": {"queries": {"needs_actor": {"sql": sql, "write": write}}}
             },
         },
     )
-    tool = "execute_writable_canned_query" if write else "execute_canned_query"
-    cookies = {"ds_actor": canned.sign({"a": actor}, "actor")} if actor else None
-    app = canned.app()
+    tool = "execute_writable_stored_query" if write else "execute_stored_query"
+    cookies = {"ds_actor": stored.sign({"a": actor}, "actor")} if actor else None
+    app = stored.app()
     async with run_asgi_lifespan(app):
         async with mcp_client_for_app(app, cookies=cookies) as client:
             result = await client.call_tool(
                 tool, {"database": "test", "query": "needs_actor"}
             )
-            rows = await canned.get_database("test").execute(
+            rows = await stored.get_database("test").execute(
                 "select count(*) from authors"
             )
 
     message = tool_error_text(result)
     assert "Unexpected KeyError" in message
     assert (
-        "while preparing parameters for canned query "
+        "while preparing parameters for stored query "
         "'needs_actor' in database 'test'. The query was not executed."
     ) in message
     if actor is not None:
@@ -981,36 +972,45 @@ async def test_missing_actor_parameter_reports_error_before_execution(
     assert rows.first()[0] == 2
 
 
-@pytest.mark.skipif(
-    not HAS_STORED_QUERIES, reason="Untrusted stored queries need Datasette 1.0"
-)
 @pytest.mark.asyncio
 async def test_untrusted_stored_queries_require_sql_permissions(datasette):
     path = datasette.get_database("test").path
-    canned = datasette_with_config(
+    stored = datasette_with_config(
         [path],
-        {"plugins": CANNED_QUERIES_CONFIG["plugins"]},
+        {"plugins": STORED_QUERIES_CONFIG["plugins"]},
         settings={"default_allow_sql": False},
     )
-    await canned.invoke_startup()
-    await canned.add_query(
+    await stored.invoke_startup()
+    await stored.add_query(
         "test", "untrusted_read", "select name from authors", is_trusted=False
     )
-    await canned.add_query(
+    await stored.add_query(
         "test", "trusted_read", "select name from authors", is_trusted=True
     )
 
-    async with Client(create_mcp_server(canned)) as client:
+    async with Client(create_mcp_server(stored)) as client:
         untrusted = await client.call_tool(
-            "execute_canned_query",
+            "execute_stored_query",
             {"database": "test", "query": "untrusted_read"},
         )
         trusted = await client.call_tool(
-            "execute_canned_query",
+            "execute_stored_query",
             {"database": "test", "query": "trusted_read"},
         )
 
-    assert "You do not have permission to run canned query 'untrusted_read'." in (
+    assert "You do not have permission to run stored query 'untrusted_read'." in (
         tool_error_text(untrusted)
     )
     assert trusted.structured_content["rows"] == [{"name": "ADA"}, {"name": "GRACE"}]
+
+
+@pytest.mark.asyncio
+async def test_canned_queries_setting_still_enables_stored_query_tools(datasette):
+    path = datasette.get_database("test").path
+    legacy = datasette_with_config(
+        [path], {"plugins": {"datasette-mcp": {"canned_queries": True}}}
+    )
+    async with Client(create_mcp_server(legacy)) as client:
+        tools = {tool.name for tool in (await client.list_tools()).tools}
+
+    assert "list_stored_queries" in tools
