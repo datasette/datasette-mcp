@@ -12,7 +12,6 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        datasette-version: ["<1.0", ">=1.0a37"]
     steps:
     - uses: actions/checkout@v7
     - name: Set up Python ${{ matrix.python-version }}
@@ -23,7 +22,7 @@ jobs:
         cache-dependency-path: pyproject.toml
     - name: Install dependencies
       run: |
-        pip install . --group dev "datasette${{ matrix.datasette-version }}"
+        pip install . --group dev
     - name: Run tests
       run: |
         if [ -d tests/ ]; then
