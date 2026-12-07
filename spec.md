@@ -199,7 +199,11 @@ Executes one read-only SQL statement against a database and returns tabular resu
 
 Setting `stored_queries: true` in the `datasette-mcp` plugin configuration registers three additional tools after the defaults. Without the setting they are not registered and do not appear in `tools/list`. The setting's previous name, `canned_queries`, is still accepted.
 
-- `list_stored_queries(database=None)` returns `{"queries": [...]}`. Each entry has `database`, `name`, `title`, `description`, `sql` (`null` when the query sets `hide_sql`), `parameters` (caller-supplied parameters, excluding magic parameters that start with `_`) and `write`.
+- `list_stored_queries(database=None, search=None, limit=50, cursor=None)` returns `{"queries": [...], "next_cursor": ...}` using `Datasette.list_queries()`. Each entry has `database`, `name`, `title`, `description`, `sql` (`null` when the query sets `hide_sql`), `parameters` (caller-supplied parameters, excluding magic parameters that start with `_`), `write` and `private` (the query's `is_private` flag).
+  - `search` matches the query name, title, description and SQL.
+  - `limit` must be between 1 and 1000.
+  - `next_cursor` is `null` on the last page, otherwise it is passed back as `cursor` with the same `database` and `search`.
+  - Queries in a database the actor cannot view are dropped from the page, so a page can hold fewer than `limit` queries while `next_cursor` is set.
 - `execute_stored_query(database, query, parameters=None)` runs a read-only stored query through `Database.execute(..., truncate=True)` and returns the same output as `execute_sql`. Read-only annotations.
 - `execute_writable_stored_query(database, query, parameters=None)` runs a stored query marked as writable through `Database.execute_write()` and returns `{"database", "query", "message", "rows_affected"}`. Annotated with `read_only_hint=false` and `destructive_hint=true`.
 
@@ -208,7 +212,7 @@ Each tool only accepts the kind of query it is for, and points the model at the 
 Permissions mirror Datasette's query pages for the request actor:
 
 - The database must pass the same visibility check as the other tools.
-- The actor needs `view-query` for the query. Queries the actor cannot view produce the same error as missing queries.
+- The actor needs `view-query` for the query. Queries the actor cannot view, including other actors' private queries, produce the same error as missing queries.
 - Untrusted stored queries also require `execute-sql` (reads) or `execute-write-sql` plus `ensure_query_write_permissions()` (writes). Trusted queries, which include all config-defined queries by default, need only `view-query`.
 - Writes to an immutable database are rejected.
 

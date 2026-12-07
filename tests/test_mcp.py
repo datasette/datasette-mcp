@@ -653,6 +653,7 @@ async def test_list_stored_queries(stored_datasette):
         "sql": "select id, name from authors where name = :name",
         "parameters": ["name"],
         "write": False,
+        "private": False,
     }
     assert queries["secret_sql"]["sql"] is None
     assert queries["add_author"]["write"] is True
@@ -806,7 +807,7 @@ async def test_stored_queries_hidden_with_database(datasette):
             {"database": "test", "query": "secret_sql"},
         )
 
-    assert listed.structured_content == {"queries": []}
+    assert listed.structured_content == {"queries": [], "next_cursor": None}
     assert "does not exist or is not available" in tool_error_text(executed)
 
 
@@ -1014,3 +1015,150 @@ async def test_canned_queries_setting_still_enables_stored_query_tools(datasette
         tools = {tool.name for tool in (await client.list_tools()).tools}
 
     assert "list_stored_queries" in tools
+
+
+@pytest.mark.asyncio
+async def test_list_stored_queries_search(stored_datasette):
+    async with Client(
+        create_mcp_server(stored_datasette), raise_exceptions=True
+    ) as client:
+        by_title = await client.call_tool("list_stored_queries", {"search": "by name"})
+        by_sql = await client.call_tool(
+            "list_stored_queries", {"database": "test", "search": "missing_table"}
+        )
+        no_match = await client.call_tool("list_stored_queries", {"search": "zzz"})
+
+    assert [q["name"] for q in by_title.structured_content["queries"]] == [
+        "author_by_name"
+    ]
+    assert [q["name"] for q in by_sql.structured_content["queries"]] == ["broken_write"]
+    assert no_match.structured_content == {"queries": [], "next_cursor": None}
+
+
+@pytest.mark.parametrize("database", [None, "test"], ids=["all", "one-database"])
+@pytest.mark.asyncio
+async def test_list_stored_queries_pagination(stored_datasette, database):
+    arguments = {"limit": 2}
+    if database:
+        arguments["database"] = database
+    pages = []
+    async with Client(
+        create_mcp_server(stored_datasette), raise_exceptions=True
+    ) as client:
+        while True:
+            page = (
+                await client.call_tool("list_stored_queries", arguments)
+            ).structured_content
+            pages.append([q["name"] for q in page["queries"]])
+            if page["next_cursor"] is None:
+                break
+            arguments = dict(arguments, cursor=page["next_cursor"])
+
+    # Ordered by title, falling back to name
+    assert pages == [
+        ["add_author", "add_author_default_message"],
+        ["author_by_name", "broken_write"],
+        ["secret_sql"],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_list_stored_queries_search_and_pagination_combine(stored_datasette):
+    async with Client(
+        create_mcp_server(stored_datasette), raise_exceptions=True
+    ) as client:
+        first = (
+            await client.call_tool(
+                "list_stored_queries", {"search": "add_author", "limit": 1}
+            )
+        ).structured_content
+        second = (
+            await client.call_tool(
+                "list_stored_queries",
+                {"search": "add_author", "limit": 1, "cursor": first["next_cursor"]},
+            )
+        ).structured_content
+
+    assert [q["name"] for q in first["queries"]] == ["add_author"]
+    assert [q["name"] for q in second["queries"]] == ["add_author_default_message"]
+    assert second["next_cursor"] is None
+
+
+@pytest.mark.parametrize("limit", [0, 1001])
+@pytest.mark.asyncio
+async def test_list_stored_queries_rejects_out_of_range_limit(stored_datasette, limit):
+    async with Client(create_mcp_server(stored_datasette)) as client:
+        result = await client.call_tool("list_stored_queries", {"limit": limit})
+
+    assert result.is_error
+
+
+@pytest.mark.asyncio
+async def test_private_stored_queries_are_listed_for_their_owner_only(
+    stored_datasette,
+):
+    await stored_datasette.add_query(
+        "test",
+        "my_private",
+        "select name from authors",
+        is_private=True,
+        owner_id="owner",
+    )
+
+    async def list_as(actor_id):
+        cookies = None
+        if actor_id:
+            cookie = stored_datasette.sign({"a": {"id": actor_id}}, "actor")
+            cookies = {"ds_actor": cookie}
+        async with mcp_client_for_app(app, cookies=cookies) as client:
+            listed = await client.call_tool(
+                "list_stored_queries", {"search": "private"}
+            )
+            executed = await client.call_tool(
+                "execute_stored_query", {"database": "test", "query": "my_private"}
+            )
+        return (
+            {q["name"]: q["private"] for q in listed.structured_content["queries"]},
+            executed,
+        )
+
+    app = stored_datasette.app()
+    async with run_asgi_lifespan(app):
+        owner_listed, owner_executed = await list_as("owner")
+        other_listed, other_executed = await list_as("other")
+        anonymous_listed, anonymous_executed = await list_as(None)
+
+    assert owner_listed == {"my_private": True}
+    assert owner_executed.structured_content["rows"] == [
+        {"name": "ADA"},
+        {"name": "GRACE"},
+    ]
+    assert other_listed == {}
+    assert anonymous_listed == {}
+    for executed in (other_executed, anonymous_executed):
+        assert "does not exist or is not available" in tool_error_text(executed)
+
+
+@pytest.mark.asyncio
+async def test_list_stored_queries_skips_databases_actor_cannot_view(datasette):
+    path = datasette.get_database("test").path
+    stored = datasette_with_config(
+        [path],
+        {
+            "plugins": STORED_QUERIES_CONFIG["plugins"],
+            "databases": {
+                "test": {"permissions": {"view-database": {"id": "allowed"}}}
+            },
+        },
+    )
+    await stored.invoke_startup()
+    await stored.add_query("test", "open_query", "select 1")
+    # Datasette still grants view-query on this query to the anonymous actor
+    assert [q.name for q in (await stored.list_queries(actor=None)).queries] == [
+        "open_query"
+    ]
+
+    async with Client(create_mcp_server(stored), raise_exceptions=True) as client:
+        listed = await client.call_tool("list_stored_queries")
+
+    assert listed.structured_content == {"queries": [], "next_cursor": None}
