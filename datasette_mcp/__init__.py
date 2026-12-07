@@ -9,6 +9,8 @@ from weakref import WeakKeyDictionary
 
 from datasette import hookimpl
 from datasette.database import QueryInterrupted, Results
+from datasette.resources import DatabaseResource, QueryResource
+from datasette.stored_queries import StoredQuery
 from datasette.plugins import pm
 from datasette.utils import (
     InvalidSql,
@@ -17,6 +19,8 @@ from datasette.utils import (
     validate_sql_select,
 )
 from datasette.utils.asgi import Forbidden, Request
+from datasette.views.database import MagicParameters
+from datasette.write_sql import QueryWriteRejected
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -58,7 +62,7 @@ class QueryResults(TypedDict):
     truncated: bool
 
 
-class CannedQueryInfo(TypedDict):
+class StoredQueryInfo(TypedDict):
     database: str
     name: str
     title: Optional[str]
@@ -68,11 +72,11 @@ class CannedQueryInfo(TypedDict):
     write: bool
 
 
-class CannedQueryList(TypedDict):
-    queries: list[CannedQueryInfo]
+class StoredQueryList(TypedDict):
+    queries: list[StoredQueryInfo]
 
 
-class CannedWriteResult(TypedDict):
+class StoredQueryWriteResult(TypedDict):
     database: str
     query: str
     message: str
@@ -80,24 +84,6 @@ class CannedWriteResult(TypedDict):
 
 
 ParameterValue = Union[str, int, float, None]
-
-
-@dataclass
-class _CannedQuery:
-    """A canned query normalized across Datasette 0.x and 1.0 stored queries."""
-
-    database: str
-    name: str
-    sql: str
-    title: str | None
-    description: str | None
-    hide_sql: bool
-    parameters: list[str] | None
-    is_write: bool
-    is_trusted: bool
-    on_success_message: str | None
-    on_success_message_sql: str | None
-    on_error_message: str | None
 
 
 @dataclass
@@ -129,20 +115,21 @@ def create_mcp_server(datasette: Datasette) -> MCPServer:
         "Call list_databases, then get_database_schema for the selected "
         "database, then execute_sql to answer questions."
     )
-    if _canned_queries_enabled(datasette):
+    if _stored_queries_enabled(datasette):
         instructions += (
-            " Call list_canned_queries to find predefined queries, then run "
-            "them with execute_canned_query or, for queries marked as write, "
-            "execute_writable_canned_query."
+            " Call list_stored_queries to find stored queries, then run "
+            "them with execute_stored_query or, for queries marked as write, "
+            "execute_writable_stored_query."
         )
     server = MCPServer("datasette", instructions=instructions)
     pm.hook.register_mcp_tools(datasette=datasette, mcp=server)
     return server
 
 
-def _canned_queries_enabled(datasette: Datasette) -> bool:
+def _stored_queries_enabled(datasette: Datasette) -> bool:
     config = datasette.plugin_config(PLUGIN_NAME) or {}
-    return bool(config.get("canned_queries"))
+    # canned_queries is the name this setting had before datasette-mcp 0.5
+    return bool(config.get("stored_queries") or config.get("canned_queries"))
 
 
 @hookimpl
@@ -203,22 +190,22 @@ def register_mcp_tools(datasette: Datasette, mcp: MCPServer) -> None:
         results = await _execute_read_only_sql(db, sql)
         return _query_results(database, results)
 
-    if _canned_queries_enabled(datasette):
-        _register_canned_query_tools(datasette, mcp)
+    if _stored_queries_enabled(datasette):
+        _register_stored_query_tools(datasette, mcp)
 
 
-def _register_canned_query_tools(datasette: Datasette, mcp: MCPServer) -> None:
+def _register_stored_query_tools(datasette: Datasette, mcp: MCPServer) -> None:
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-    async def list_canned_queries(
+    async def list_stored_queries(
         ctx: Context,
         database: Optional[str] = None,
-    ) -> CannedQueryList:
-        """List the predefined canned queries available to you.
+    ) -> StoredQueryList:
+        """List the stored queries available to you.
 
         Pass a database name to list only that database's queries. Each query
         lists the parameters it accepts. Queries with write=true change data
-        and must be run with execute_writable_canned_query; all others are run
-        with execute_canned_query.
+        and must be run with execute_writable_stored_query; all others are run
+        with execute_stored_query.
         """
         actor = _actor_from_context(ctx)
         if database is None:
@@ -226,48 +213,56 @@ def _register_canned_query_tools(datasette: Datasette, mcp: MCPServer) -> None:
         else:
             await _get_visible_database(datasette, ctx, database)
             database_names = [database]
-        queries = []
+        await datasette.invoke_startup()
+        queries: list[StoredQueryInfo] = []
         for database_name in database_names:
             db = datasette.databases[database_name]
-            for query in await _visible_canned_queries(
-                datasette,
-                actor,
-                database_name,
-            ):
-                queries.append(
-                    {
-                        "database": database_name,
-                        "name": query.name,
-                        "title": query.title,
-                        "description": query.description,
-                        "sql": None if query.hide_sql else query.sql,
-                        "parameters": await _canned_query_parameters(db, query),
-                        "write": query.is_write,
-                    }
+            cursor = None
+            while True:
+                page = await datasette.list_queries(
+                    database_name,
+                    actor=actor,
+                    limit=1000,
+                    cursor=cursor,
                 )
+                for query in page.queries:
+                    queries.append(
+                        {
+                            "database": database_name,
+                            "name": query.name,
+                            "title": query.title,
+                            "description": query.description,
+                            "sql": None if query.hide_sql else query.sql,
+                            "parameters": await _stored_query_parameters(db, query),
+                            "write": query.is_write,
+                        }
+                    )
+                if not page.has_more:
+                    break
+                cursor = page.next
         return {"queries": queries}
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-    async def execute_canned_query(
+    async def execute_stored_query(
         database: str,
         query: str,
         ctx: Context,
         parameters: Optional[dict[str, ParameterValue]] = None,
     ) -> QueryResults:
-        """Run a read-only canned query and return column-keyed rows.
+        """Run a read-only stored query and return column-keyed rows.
 
-        Use list_canned_queries to find query names and the parameters each
+        Use list_stored_queries to find query names and the parameters each
         one accepts. Missing parameters are treated as empty strings.
         """
-        db, canned_query = await _get_canned_query_for_execution(
+        db, stored_query = await _get_stored_query_for_execution(
             datasette, ctx, database, query, write=False
         )
-        params = await _canned_query_params(
-            datasette, ctx, db, canned_query, parameters
+        params = await _stored_query_params(
+            datasette, ctx, db, stored_query, parameters
         )
         with _sql_errors_as_tool_errors():
             results = await db.execute(
-                canned_query.sql,
+                stored_query.sql,
                 params,
                 truncate=True,
                 log_sql_errors=False,
@@ -275,46 +270,45 @@ def _register_canned_query_tools(datasette: Datasette, mcp: MCPServer) -> None:
         return _query_results(database, results)
 
     @mcp.tool(annotations=WRITE_ANNOTATIONS)
-    async def execute_writable_canned_query(
+    async def execute_writable_stored_query(
         database: str,
         query: str,
         ctx: Context,
         parameters: Optional[dict[str, ParameterValue]] = None,
-    ) -> CannedWriteResult:
-        """Run a writable canned query, which can change data in the database.
+    ) -> StoredQueryWriteResult:
+        """Run a writable stored query, which can change data in the database.
 
-        Only queries listed by list_canned_queries with write=true can be run
+        Only queries listed by list_stored_queries with write=true can be run
         with this tool. Missing parameters are treated as empty strings.
         """
-        db, canned_query = await _get_canned_query_for_execution(
+        db, stored_query = await _get_stored_query_for_execution(
             datasette, ctx, database, query, write=True
         )
         if not db.is_mutable:
             raise ToolError(f"Database {database!r} is immutable.")
-        params = await _canned_query_params(
-            datasette, ctx, db, canned_query, parameters
+        params = await _stored_query_params(
+            datasette, ctx, db, stored_query, parameters
         )
-        write_kwargs = {}
-        if _has_stored_queries(datasette):
-            write_kwargs["request"] = _datasette_request(ctx)
         try:
-            cursor = await db.execute_write(canned_query.sql, params, **write_kwargs)
+            cursor = await db.execute_write(
+                stored_query.sql, params, request=_datasette_request(ctx)
+            )
         except (QueryInterrupted, sqlite3.DatabaseError, sqlite3.Warning) as ex:
-            raise ToolError(canned_query.on_error_message or str(ex)) from None
+            raise ToolError(stored_query.on_error_message or str(ex)) from None
         rows_affected = None if cursor.rowcount == -1 else cursor.rowcount
         message = None
-        if canned_query.on_success_message_sql:
+        if stored_query.on_success_message_sql:
             try:
                 first = (
-                    await db.execute(canned_query.on_success_message_sql, params)
+                    await db.execute(stored_query.on_success_message_sql, params)
                 ).first()
                 if first:
                     message = first[0]
             except (QueryInterrupted, sqlite3.DatabaseError, sqlite3.Warning) as ex:
                 message = f"Error running on_success_message_sql: {ex}"
         if not message:
-            if canned_query.on_success_message:
-                message = canned_query.on_success_message
+            if stored_query.on_success_message:
+                message = stored_query.on_success_message
             elif rows_affected is None:
                 message = "Query executed"
             else:
@@ -398,21 +392,11 @@ async def _database_permission_allowed(
     action: str,
     database: str,
 ) -> bool:
-    """Check a database permission using the Datasette API available."""
-    if hasattr(datasette, "allowed"):
-        from datasette.resources import DatabaseResource
-
-        await datasette.invoke_startup()
-        return await datasette.allowed(
-            action=action,
-            resource=DatabaseResource(database),
-            actor=actor,
-        )
-    return await datasette.permission_allowed(
-        actor,
-        action,
-        database,
-        default=True,
+    await datasette.invoke_startup()
+    return await datasette.allowed(
+        action=action,
+        resource=DatabaseResource(database),
+        actor=actor,
     )
 
 
@@ -491,129 +475,44 @@ def _query_results(database: str, results: Results) -> QueryResults:
     }
 
 
-def _has_stored_queries(datasette: Datasette) -> bool:
-    """Datasette 1.0 replaced canned queries with stored queries."""
-    return hasattr(datasette, "get_query")
-
-
-def _canned_query_from_stored_query(query: Any) -> _CannedQuery:
-    return _CannedQuery(
-        database=query.database,
-        name=query.name,
-        sql=query.sql,
-        title=query.title,
-        description=query.description,
-        hide_sql=bool(query.hide_sql),
-        parameters=list(query.parameters) or None,
-        is_write=bool(query.is_write),
-        is_trusted=bool(query.is_trusted),
-        on_success_message=query.on_success_message,
-        on_success_message_sql=query.on_success_message_sql,
-        on_error_message=query.on_error_message,
-    )
-
-
-def _canned_query_from_dict(database: str, query: dict[str, Any]) -> _CannedQuery:
-    return _CannedQuery(
-        database=database,
-        name=query["name"],
-        sql=query["sql"],
-        title=query.get("title"),
-        description=query.get("description"),
-        hide_sql=bool(query.get("hide_sql")),
-        parameters=query.get("params"),
-        is_write=bool(query.get("write")),
-        # Datasette 0.x runs any canned query its actor is allowed to view
-        is_trusted=True,
-        on_success_message=query.get("on_success_message"),
-        on_success_message_sql=None,
-        on_error_message=query.get("on_error_message"),
-    )
-
-
-async def _canned_query_visible(
+async def _stored_query_visible(
     datasette: Datasette,
     actor: dict[str, Any] | None,
     database: str,
     name: str,
 ) -> bool:
-    if _has_stored_queries(datasette):
-        from datasette.resources import QueryResource
-
-        return await datasette.allowed(
-            action="view-query",
-            resource=QueryResource(database=database, query=name),
-            actor=actor,
-        )
-    return await datasette.permission_allowed(
-        actor,
-        "view-query",
-        (database, name),
-        default=True,
+    return await datasette.allowed(
+        action="view-query",
+        resource=QueryResource(database=database, query=name),
+        actor=actor,
     )
 
 
-async def _visible_canned_queries(
-    datasette: Datasette,
-    actor: dict[str, Any] | None,
-    database: str,
-) -> list[_CannedQuery]:
-    """Canned queries in a visible database that this actor can view."""
-    if _has_stored_queries(datasette):
-        await datasette.invoke_startup()
-        queries = []
-        cursor = None
-        while True:
-            page = await datasette.list_queries(
-                database,
-                actor=actor,
-                limit=1000,
-                cursor=cursor,
-            )
-            queries.extend(_canned_query_from_stored_query(q) for q in page.queries)
-            if not page.has_more:
-                return queries
-            cursor = page.next
-    queries = []
-    for name, query in (await datasette.get_canned_queries(database, actor)).items():
-        if await _canned_query_visible(datasette, actor, database, name):
-            queries.append(_canned_query_from_dict(database, query))
-    return queries
-
-
-async def _get_canned_query_for_execution(
+async def _get_stored_query_for_execution(
     datasette: Datasette,
     ctx: Context,
     database: str,
     name: str,
     write: bool,
-) -> tuple[Database, _CannedQuery]:
-    """Find a canned query and check this actor may execute it."""
+) -> tuple[Database, StoredQuery]:
+    """Find a stored query and check this actor may execute it."""
     db, actor = await _get_visible_database(datasette, ctx, database)
-    query = None
-    if _has_stored_queries(datasette):
-        await datasette.invoke_startup()
-        stored_query = await datasette.get_query(database, name)
-        if stored_query is not None:
-            query = _canned_query_from_stored_query(stored_query)
-    else:
-        canned_query = await datasette.get_canned_query(database, name, actor)
-        if canned_query is not None:
-            query = _canned_query_from_dict(database, canned_query)
-    if query is None or not await _canned_query_visible(
+    await datasette.invoke_startup()
+    query = await datasette.get_query(database, name)
+    if query is None or not await _stored_query_visible(
         datasette, actor, database, name
     ):
         raise ToolError(
-            f"Canned query {name!r} does not exist or is not available in "
+            f"Stored query {name!r} does not exist or is not available in "
             f"database {database!r}."
         )
     if write and not query.is_write:
         raise ToolError(
-            f"Canned query {name!r} is read-only; use execute_canned_query."
+            f"Stored query {name!r} is read-only; use execute_stored_query."
         )
     if query.is_write and not write:
         raise ToolError(
-            f"Canned query {name!r} writes data; use execute_writable_canned_query."
+            f"Stored query {name!r} writes data; use execute_writable_stored_query."
         )
     if not query.is_trusted:
         await _ensure_untrusted_query_allowed(datasette, actor, database, query)
@@ -624,15 +523,14 @@ async def _ensure_untrusted_query_allowed(
     datasette: Datasette,
     actor: dict[str, Any] | None,
     database: str,
-    query: _CannedQuery,
+    query: StoredQuery,
 ) -> None:
-    """Apply Datasette 1.0's SQL permissions to untrusted stored queries."""
-    from datasette.write_sql import QueryWriteRejected
+    """Apply Datasette's SQL permissions to untrusted stored queries."""
 
     action = "execute-write-sql" if query.is_write else "execute-sql"
     if not await _database_permission_allowed(datasette, actor, action, database):
         raise ToolError(
-            f"You do not have permission to run canned query {query.name!r}."
+            f"You do not have permission to run stored query {query.name!r}."
         )
     if query.is_write:
         try:
@@ -643,28 +541,26 @@ async def _ensure_untrusted_query_allowed(
             raise ToolError(str(ex)) from None
 
 
-async def _canned_query_parameters(db: Database, query: _CannedQuery) -> list[str]:
+async def _stored_query_parameters(db: Database, query: StoredQuery) -> list[str]:
     """The parameters a caller can supply, excluding magic parameters."""
     parameters = query.parameters or await derive_named_parameters(db, query.sql)
     return [p for p in parameters if not p.startswith("_")]
 
 
-async def _canned_query_params(
+async def _stored_query_params(
     datasette: Datasette,
     ctx: Context,
     db: Database,
-    query: _CannedQuery,
+    query: StoredQuery,
     supplied: dict[str, ParameterValue] | None,
 ) -> dict[str, Any]:
-    from datasette.views.database import MagicParameters
-
     try:
         supplied = supplied or {}
-        allowed = await _canned_query_parameters(db, query)
+        allowed = await _stored_query_parameters(db, query)
         unknown = sorted(set(supplied) - set(allowed))
         if unknown:
             raise ToolError(
-                "Unknown parameters for canned query {!r}: {}. Accepted parameters: "
+                "Unknown parameters for stored query {!r}: {}. Accepted parameters: "
                 "{}.".format(
                     query.name,
                     ", ".join(unknown),
@@ -672,12 +568,11 @@ async def _canned_query_params(
                 )
             )
         params = {name: supplied.get(name, "") for name in allowed}
-        request = _datasette_request(ctx)
-        if _has_stored_queries(datasette):
-            magic_params = MagicParameters(query.sql, params, request, datasette)
-            await magic_params.execute_params()
-            return magic_params
-        return MagicParameters(params, request, datasette)
+        magic_params = MagicParameters(
+            query.sql, params, _datasette_request(ctx), datasette
+        )
+        await magic_params.execute_params()
+        return magic_params
     except ToolError:
         raise
     except Exception as ex:
@@ -686,7 +581,7 @@ async def _canned_query_params(
             error_description += f" for key {ex.args[0]!r}"
         raise ToolError(
             f"Unexpected {error_description} while preparing parameters for "
-            f"canned query {query.name!r} in database {query.database!r}. "
+            f"stored query {query.name!r} in database {query.database!r}. "
             "The query was not executed."
         ) from None
 
