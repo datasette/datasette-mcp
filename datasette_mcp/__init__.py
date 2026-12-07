@@ -4,7 +4,7 @@ import base64
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Annotated, Any, Optional, Union
 from weakref import WeakKeyDictionary
 
 from datasette import hookimpl
@@ -70,10 +70,12 @@ class StoredQueryInfo(TypedDict):
     sql: Optional[str]
     parameters: list[str]
     write: bool
+    private: bool
 
 
 class StoredQueryList(TypedDict):
     queries: list[StoredQueryInfo]
+    next_cursor: Optional[str]
 
 
 class StoredQueryWriteResult(TypedDict):
@@ -105,6 +107,9 @@ WRITE_ANNOTATIONS = ToolAnnotations(
 )
 
 PLUGIN_NAME = "datasette-mcp"
+
+# The largest page Datasette.list_queries() will return
+MAX_QUERIES_PAGE_SIZE = 1000
 
 _states: WeakKeyDictionary[Datasette, _MCPState] = WeakKeyDictionary()
 
@@ -199,48 +204,57 @@ def _register_stored_query_tools(datasette: Datasette, mcp: MCPServer) -> None:
     async def list_stored_queries(
         ctx: Context,
         database: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: Annotated[int, Field(ge=1, le=MAX_QUERIES_PAGE_SIZE)] = 50,
+        cursor: Optional[str] = None,
     ) -> StoredQueryList:
-        """List the stored queries available to you.
+        """List the stored queries available to you, one page at a time.
 
-        Pass a database name to list only that database's queries. Each query
-        lists the parameters it accepts. Queries with write=true change data
-        and must be run with execute_writable_stored_query; all others are run
-        with execute_stored_query.
+        Pass a database name to list only that database's queries, and search
+        to find queries whose name, title, description or SQL contains that
+        text. If next_cursor is not null there are more queries: call this
+        tool again with the same database and search and that value as cursor.
+
+        Each query lists the parameters it accepts. Queries with write=true
+        change data and must be run with execute_writable_stored_query; all
+        others are run with execute_stored_query. Queries with private=true
+        are only visible to you.
         """
         actor = _actor_from_context(ctx)
-        if database is None:
-            database_names = await _visible_database_names(datasette, actor)
-        else:
+        if database is not None:
             await _get_visible_database(datasette, ctx, database)
-            database_names = [database]
         await datasette.invoke_startup()
+        page = await datasette.list_queries(
+            database,
+            actor=actor,
+            limit=limit,
+            cursor=cursor,
+            q=search or None,
+        )
+        visible_databases = set(await _visible_database_names(datasette, actor))
         queries: list[StoredQueryInfo] = []
-        for database_name in database_names:
-            db = datasette.databases[database_name]
-            cursor = None
-            while True:
-                page = await datasette.list_queries(
-                    database_name,
-                    actor=actor,
-                    limit=1000,
-                    cursor=cursor,
-                )
-                for query in page.queries:
-                    queries.append(
-                        {
-                            "database": database_name,
-                            "name": query.name,
-                            "title": query.title,
-                            "description": query.description,
-                            "sql": None if query.hide_sql else query.sql,
-                            "parameters": await _stored_query_parameters(db, query),
-                            "write": query.is_write,
-                        }
-                    )
-                if not page.has_more:
-                    break
-                cursor = page.next
-        return {"queries": queries}
+        for query in page.queries:
+            # view-query does not imply view-database, so a page can be
+            # shorter than limit
+            if query.database not in visible_databases:
+                continue
+            db = datasette.databases[query.database]
+            queries.append(
+                {
+                    "database": query.database,
+                    "name": query.name,
+                    "title": query.title,
+                    "description": query.description,
+                    "sql": None if query.hide_sql else query.sql,
+                    "parameters": await _stored_query_parameters(db, query),
+                    "write": query.is_write,
+                    "private": query.is_private,
+                }
+            )
+        return {
+            "queries": queries,
+            "next_cursor": page.next if page.has_more else None,
+        }
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def execute_stored_query(
