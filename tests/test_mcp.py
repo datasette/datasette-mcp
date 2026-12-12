@@ -1162,3 +1162,46 @@ async def test_list_stored_queries_skips_databases_actor_cannot_view(datasette):
         listed = await client.call_tool("list_stored_queries")
 
     assert listed.structured_content == {"queries": [], "next_cursor": None}
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3])
+@pytest.mark.asyncio
+async def test_stored_query_pagination_excludes_hidden_databases(tmp_path, limit):
+    hidden = ["a_hidden", "c_hidden", "f_hidden"]
+    public = ["b,public", "d_public", "e_public"]
+    paths = [tmp_path / f"{name}.db" for name in hidden + public]
+    for path in paths:
+        path.touch()
+    stored = datasette_with_config(
+        [str(path) for path in paths],
+        {
+            "plugins": STORED_QUERIES_CONFIG["plugins"],
+            "databases": {
+                name: {"permissions": {"view-database": {"id": "allowed"}}}
+                for name in hidden
+            },
+        },
+    )
+    await stored.invoke_startup()
+    for name in hidden:
+        await stored.add_query(name, "hidden_report", "select 1", title="Hidden report")
+    await stored.add_query("b,public", "report_a", "select 1")
+    await stored.add_query("b,public", "report_b", "select 2")
+    await stored.add_query("d_public", "report_c", "select 3")
+    await stored.add_query("e_public", "unrelated", "select 4")
+
+    expected = ["report_a", "report_b", "report_c"]
+    cursor = None
+    async with Client(create_mcp_server(stored), raise_exceptions=True) as client:
+        for start in range(0, len(expected), limit):
+            page = (
+                await client.call_tool(
+                    "list_stored_queries",
+                    {"limit": limit, "search": "report", "cursor": cursor},
+                )
+            ).structured_content
+            cursor = page["next_cursor"]
+            assert "hidden" not in (cursor or "").lower()
+            names = [q["name"] for q in page["queries"]]
+            assert names == expected[start : start + limit]
+            assert (cursor is None) == (start + limit >= len(expected))

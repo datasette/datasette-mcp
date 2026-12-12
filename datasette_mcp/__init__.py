@@ -16,6 +16,8 @@ from datasette.utils import (
     InvalidSql,
     derive_named_parameters,
     sqlite3,
+    tilde_decode,
+    tilde_encode,
     validate_sql_select,
 )
 from datasette.utils.asgi import Forbidden, Request
@@ -221,23 +223,23 @@ def _register_stored_query_tools(datasette: Datasette, mcp: MCPServer) -> None:
         are only visible to you.
         """
         actor = _actor_from_context(ctx)
-        if database is not None:
-            await _get_visible_database(datasette, ctx, database)
         await datasette.invoke_startup()
-        page = await datasette.list_queries(
-            database,
-            actor=actor,
-            limit=limit,
-            cursor=cursor,
-            q=search or None,
-        )
-        visible_databases = set(await _visible_database_names(datasette, actor))
+        visible_databases = await _visible_database_names(datasette, actor)
+        if database is not None:
+            if database not in visible_databases:
+                raise ToolError(
+                    f"Database {database!r} does not exist or is not available."
+                )
+            page = await datasette.list_queries(
+                database, actor=actor, limit=limit, cursor=cursor, q=search or None
+            )
+            stored_queries, next_cursor = page.queries, page.next
+        else:
+            stored_queries, next_cursor = await _queries_across_databases(
+                datasette, actor, visible_databases, search, limit, cursor
+            )
         queries: list[StoredQueryInfo] = []
-        for query in page.queries:
-            # view-query does not imply view-database, so a page can be
-            # shorter than limit
-            if query.database not in visible_databases:
-                continue
+        for query in stored_queries:
             db = datasette.databases[query.database]
             queries.append(
                 {
@@ -251,10 +253,7 @@ def _register_stored_query_tools(datasette: Datasette, mcp: MCPServer) -> None:
                     "private": query.is_private,
                 }
             )
-        return {
-            "queries": queries,
-            "next_cursor": page.next if page.has_more else None,
-        }
+        return {"queries": queries, "next_cursor": next_cursor}
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def execute_stored_query(
@@ -487,6 +486,43 @@ def _query_results(database: str, results: Results) -> QueryResults:
         "rows": rows,
         "truncated": results.truncated,
     }
+
+
+async def _queries_across_databases(
+    datasette: Datasette,
+    actor: dict[str, Any] | None,
+    visible_databases: list[str],
+    search: str | None,
+    limit: int,
+    cursor: str | None,
+) -> tuple[list[StoredQuery], str | None]:
+    """Page through visible databases in name order, then by query within each."""
+    # view-query does not imply view-database. A global Datasette cursor can
+    # contain a hidden database, query name and title, even if we drop the row.
+    encoded_database, _, query_cursor = (cursor or "").partition(",")
+    start_database = tilde_decode(encoded_database)
+    queries: list[StoredQuery] = []
+    for name in visible_databases:
+        if name < start_database:
+            continue
+        remaining = limit - len(queries)
+        page = await datasette.list_queries(
+            name,
+            actor=actor,
+            limit=remaining or 1,
+            cursor=(query_cursor or None) if name == start_database else None,
+            q=search or None,
+        )
+        if not page.queries:
+            continue
+        if not remaining:
+            # The previous database filled the page exactly. Resume at the
+            # start of the next visible database with a matching query.
+            return queries, f"{tilde_encode(name)},"
+        queries.extend(page.queries)
+        if page.next:
+            return queries, f"{tilde_encode(name)},{page.next}"
+    return queries, None
 
 
 async def _stored_query_visible(

@@ -203,7 +203,7 @@ Setting `stored_queries: true` in the `datasette-mcp` plugin configuration regis
   - `search` matches the query name, title, description and SQL.
   - `limit` must be between 1 and 1000.
   - `next_cursor` is `null` on the last page, otherwise it is passed back as `cursor` with the same `database` and `search`.
-  - Queries in a database the actor cannot view are dropped from the page, so a page can hold fewer than `limit` queries while `next_cursor` is set.
+  - Only databases the actor can view contribute to the results or the cursor. Across databases, queries are paginated in database name order using Datasette's ordering within each database.
 - `execute_stored_query(database, query, parameters=None)` runs a read-only stored query through `Database.execute(..., truncate=True)` and returns the same output as `execute_sql`. Read-only annotations.
 - `execute_writable_stored_query(database, query, parameters=None)` runs a stored query marked as writable through `Database.execute_write()` and returns `{"database", "query", "message", "rows_affected"}`. Annotated with `read_only_hint=false` and `destructive_hint=true`.
 
